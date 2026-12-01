@@ -60,6 +60,7 @@ class Scenario:
     offline_only: bool = False
     nonterminal_contact_geoms: tuple[str, ...] = ()
     collision_penalty_points: int = 0
+    ordered_scoring_policy: str = "ordered_standoff_v1"
 
     @property
     def supported(self) -> bool:

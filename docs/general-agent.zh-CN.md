@@ -6,6 +6,8 @@
 
 直接构造 `GeneralAgent` / `SubgoalState` 同样默认 `measured`。完整上下文、按需记忆、底层执行与评分不变，连续错误次数上限仍默认关闭。历史实验的冻结源码和记录不受本次默认模式恢复影响。
 
+当前实验选择为 `--subgoal-updates measured --mode query --memory-query-interval 10`：保留每 10 次普通主模型请求强制查询记忆，恢复程序判断局部完成和路线进度。主模型仍调用 `set_subgoal` 制定目标，当前工具列表不提供 `update_subgoal`。完整运行参数见 [README 当前实验命令](../README.md)；通用 CLI 的记忆间隔默认仍为 0。评分沿用当前的中心距离 0.90–1.10 米与分段距离分，不回退到历史评分规则。
+
 ## Agent 自主更新子任务（可选实验模式）
 
 显式使用 `--subgoal-updates agent` 可复现自主判断版本。主决策模型通过 `update_subgoal` 显式判断当前子任务的 `active`、`recovering`、`completed` 或 `abandoned` 状态，并给出简短依据。此模式中程序记录当前位姿、目标绑定、动作实际结果与无进展诊断，但这些事实不自动完成子任务、推进保存的路线或触发恢复状态。
@@ -80,7 +82,7 @@ python -m go2_demo.general_episode_run \
   --task-config configs/general_agent/occluded_return.json --validate-only
 ```
 
-运行新的有按需记忆版本（这条命令会调用模型 API，输出目录必须不存在）：
+下面是自主查询（记忆间隔默认 0）的通用最小示例；当前 planning-v3 的每 10 次强制查询及完整预算见 [README 当前实验命令](../README.md)。这条命令会调用模型 API，输出目录必须不存在：
 
 ```bash
 MUJOCO_GL=egl OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONPATH=. \

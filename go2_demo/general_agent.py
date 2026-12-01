@@ -209,9 +209,18 @@ class RequestBudgetReached(RuntimeError):
         self.termination = termination
 
 
+def validate_memory_query_interval(interval, memory_enabled):
+    if type(interval) is not int or interval < 0:
+        raise ValueError("memory_query_interval must be a nonnegative integer")
+    if interval and not memory_enabled:
+        raise ValueError("Periodic memory queries require a memory reader (query mode)")
+    return interval
+
+
 class GeneralAgent:
     def __init__(self, task, planner, executor, *, reader=None, feedback_provider=lambda: {},
-                 limits=None, log=None, subgoal_updates="measured"):
+                 limits=None, log=None, subgoal_updates="measured", memory_query_interval=0):
+        self.memory_query_interval = validate_memory_query_interval(memory_query_interval, reader is not None)
         self.task = validate_task(task)
         self.target_ids = tuple(t["target_id"] for t in self.task["targets"])
         self.planner, self.reader, self.executor = planner, reader, executor
@@ -224,6 +233,15 @@ class GeneralAgent:
         self.unknown_usage = self.step = 0
         self.started = time.monotonic()
         self.memory_card = None
+        self._periodic_forced_turn = False
+        self._memory_schedule = {
+            "interval": memory_query_interval, "planner_requests_since_query": 0,
+            "forced_planner_requests": 0, "forced_queries_completed": 0,
+            "voluntary_queries_completed": 0, "query_failures": 0,
+            "forced_query_failures": 0, "reader_called_queries": 0,
+            "cache_hit_queries": 0, "empty_queries": 0, "bypasses": {},
+            "last_successful_query_planner_request": None,
+        }
 
     def _request(self, client, role, payload, rgb, tools):
         remaining = self.limits.max_wall_seconds - (time.monotonic() - self.started)
@@ -234,6 +252,9 @@ class GeneralAgent:
         if role == "reader" and self.requests[role] >= self.limits.max_reader_requests:
             raise RequestBudgetReached("reader_budget")
         self.requests[role] += 1
+        if role == "planner" and self.memory_query_interval:
+            key = "forced_planner_requests" if self._periodic_forced_turn else "planner_requests_since_query"
+            self._memory_schedule[key] += 1
         client.raw_usage = None
         self.log("request_started", role=role, ordinal=self.requests[role], public=deepcopy(payload),
                  tools=[t["function"]["name"] for t in tools])
@@ -274,6 +295,63 @@ class GeneralAgent:
             data["target_ids"] = list(dict.fromkeys(t["target_id"] for t in observation.get("grounded_targets", [])))
             self.memory.append("observation", self.step, observation["image_id"], data)
 
+    def _periodic_gate(self, available, before, payload):
+        """Require a model-authored query; never generate routes or memory facts."""
+        if not self.memory_query_interval:
+            return available
+        since = self._memory_schedule["planner_requests_since_query"]
+        due = since >= self.memory_query_interval
+        bypass = None
+        if due:
+            if before.get("task_feedback", {}).get("task_completed") is True:
+                bypass = "task_completed"
+            elif before.get("native_actions_remaining") == 0:
+                bypass = "native_action_budget"
+            elif self.limits.max_requests - sum(self.requests.values()) < 3:
+                bypass = "request_budget"
+            elif self.requests["reader"] >= self.limits.max_reader_requests:
+                bypass = "reader_budget"
+        self._periodic_forced_turn = due and bypass is None
+        if bypass:
+            counts = self._memory_schedule["bypasses"]
+            counts[bypass] = counts.get(bypass, 0) + 1
+        schedule = {"interval": self.memory_query_interval, "ordinary_requests_since_query": since,
+                    "query_required": self._periodic_forced_turn, "bypass_reason": bypass}
+        if self._periodic_forced_turn:
+            schedule["instruction"] = (
+                "Before the next action, use memory_query to ask for recorded evidence relevant "
+                "to your current task or subgoal: past observations, actions or outcomes. "
+                "Write the question and optional scope yourself. Check attached originals; "
+                "historical evidence does not establish current visibility. If a query fails, "
+                "correct it using the error feedback; narrow its metadata scope if necessary.")
+            available = [t for t in available if t["function"]["name"] == "memory_query"]
+        payload["memory_schedule"] = schedule
+        self.log("periodic_memory_gate", planner_request=self.requests["planner"] + 1, **schedule)
+        return available
+
+    def _periodic_query_result(self, *, success, arguments=None, answer=None, error_code=None,
+                               reader_requests_started=0):
+        if not self.memory_query_interval:
+            return
+        stats = self._memory_schedule
+        answer = answer or {}
+        if success:
+            stats["planner_requests_since_query"] = 0
+            stats["last_successful_query_planner_request"] = self.requests["planner"]
+            stats["forced_queries_completed" if self._periodic_forced_turn else "voluntary_queries_completed"] += 1
+            stats["reader_called_queries"] += int(bool(answer.get("reader_called")))
+            stats["cache_hit_queries"] += int(bool(answer.get("cache_hit")))
+            stats["empty_queries"] += int(not answer.get("card") or not answer["card"].get("event_ids"))
+        else:
+            stats["query_failures"] += 1
+            stats["forced_query_failures"] += int(self._periodic_forced_turn)
+        self.log("periodic_memory_result", planner_request=self.requests["planner"],
+                 forced=self._periodic_forced_turn, success=success, arguments=deepcopy(arguments),
+                 candidate_count=answer.get("candidate_count"), reader_called=reader_requests_started > 0,
+                 reader_requests_started=reader_requests_started,
+                 cache_hit=answer.get("cache_hit", False),
+                 card_empty=not answer.get("card") or not answer["card"].get("event_ids"), error_code=error_code)
+
     def run(self):
         errors = 0
         self._remember_observation(self.observation())
@@ -289,11 +367,14 @@ class GeneralAgent:
                 sum(self.requests.values()) + 1 < self.limits.max_requests))
             payload = {"public_task": self.task, "observation": before, "task_state": state,
                        "memory_card": self.memory_card, "requests_remaining": self.limits.max_requests - sum(self.requests.values())}
+            available = self._periodic_gate(available, before, payload)
             try:
                 call = self._request(self.planner, "planner", payload, self.executor.harness.frame.rgb, available)
             except RequestBudgetReached as exc:
                 return self.result(exc.termination)
             except ModelError as exc:
+                if self._periodic_forced_turn:
+                    self._periodic_query_result(success=False, error_code=exc.code)
                 errors += 1
                 decision = getattr(self.planner, "last_decision", None)
                 self.log("model_error", code=exc.code, message=str(exc),
@@ -303,10 +384,13 @@ class GeneralAgent:
                 if self.limits.max_consecutive_errors and errors >= self.limits.max_consecutive_errors:
                     return self.result("model_error")
                 continue
+            if self.memory_query_interval and call.name == "memory_query" and not self._periodic_forced_turn:
+                self._memory_schedule["planner_requests_since_query"] -= 1
             self.step += 1
             self.tools_used[call.name] += 1
             self.log("choice", step=self.step, tool=call.name, arguments=call.arguments)
             terminal = None
+            reader_requests_before = self.requests["reader"]
             try:
                 schema = next((t["function"]["parameters"] for t in available if t["function"]["name"] == call.name), None)
                 if schema is None:
@@ -317,10 +401,16 @@ class GeneralAgent:
             except RequestBudgetReached as exc:
                 feedback = {"status": "budget_exhausted", "executed": False, "error_code": exc.termination}
                 terminal = exc.termination
+                if call.name == "memory_query" or self._periodic_forced_turn:
+                    self._periodic_query_result(success=False, arguments=call.arguments, error_code=exc.termination,
+                                                reader_requests_started=self.requests["reader"] - reader_requests_before)
             except (ValueError, ModelError) as exc:
                 errors += 1
                 feedback = {"status": "error", "executed": False,
                             "error_code": getattr(exc, "code", "INVALID_TOOL_ARGUMENTS"), "message": str(exc)}
+                if call.name == "memory_query" or self._periodic_forced_turn:
+                    self._periodic_query_result(success=False, arguments=call.arguments, error_code=feedback["error_code"],
+                                                reader_requests_started=self.requests["reader"] - reader_requests_before)
             self.planner.finish(call, feedback)
             self.log("feedback", step=self.step, tool=call.name, feedback=feedback,
                      task_state=self.state.snapshot())
@@ -342,9 +432,12 @@ class GeneralAgent:
         if name == "update_subgoal":
             return self.state.update_goal(args, before), None
         if name == "memory_query":
+            reader_requests_before = self.requests["reader"]
             answer = self.memory.query(args["question"], self._select,
                                        event_types=args.get("event_types"), target_ids=args.get("target_ids"))
             self.memory_card = deepcopy(answer["card"])
+            self._periodic_query_result(success=True, arguments=args, answer=answer,
+                                        reader_requests_started=self.requests["reader"] - reader_requests_before)
             return answer, None
         recovery = args.get("route_role") == "recovery"
         actual_name = name
@@ -391,7 +484,10 @@ class GeneralAgent:
         return feedback, name if name in ("finish", "abort") and feedback.get("status") == name else None
 
     def result(self, termination):
-        return {"termination": termination, "requests": dict(self.requests), "usage": dict(self.usage),
+        result = {"termination": termination, "requests": dict(self.requests), "usage": dict(self.usage),
                 "unknown_usage_requests": self.unknown_usage, "tools_used": dict(self.tools_used),
                 "task_state": self.state.snapshot(), "elapsed_s": time.monotonic() - self.started,
                 "context": self.planner.context_stats()}
+        if self.memory_query_interval:
+            result["periodic_memory"] = deepcopy(self._memory_schedule)
+        return result

@@ -89,6 +89,10 @@ class MujocoGo2Backend:
             result.update(standoff_m=scenario.standoff_m if scenario is not None else 1.0,
                           distance_tolerance_m=scenario.distance_tolerance_m if scenario is not None else 0.18,
                           heading_tolerance_rad=0.25)
+            if goal_kind == "ordered_standoff":
+                from .ordered_evaluation import ordered_scoring_spec
+                spec = ordered_scoring_spec(getattr(scenario, "ordered_scoring_policy", "ordered_standoff_v1"))
+                result.update({key: spec[key] for key in ("standoff_m", "distance_tolerance_m", "heading_tolerance_rad")})
         return result
 
     @staticmethod
@@ -186,7 +190,9 @@ class MujocoGo2Backend:
         if scenario is not None and scenario.goal_kind == "ordered_standoff":
             from .ordered_evaluation import OrderedStandoffEvaluator
             second = next(item for item in scenario.objects if item.name == "memory_goal_b")
-            self._ordered_evaluator = OrderedStandoffEvaluator(self._target_xy, second.position[:2])
+            self._ordered_evaluator = OrderedStandoffEvaluator(
+                self._target_xy, second.position[:2],
+                scoring_policy=getattr(scenario, "ordered_scoring_policy", "ordered_standoff_v1"))
         self._renderer = mujoco.Renderer(self.model, height=self.height, width=self.width)
         if viewer:
             from mujoco import viewer as viewer_module

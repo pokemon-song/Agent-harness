@@ -1,6 +1,6 @@
 # Go2 通用大模型＋视觉几何 Harness Demo
 
-## planning-v2：通用子任务与按需记忆
+## planning-v3：程序判断子任务、定期记忆与分段评分
 
 本分支使用 `go2_demo.general_episode_run` 作为通用 Agent 入口。主模型负责目标、数字路点、恢复动作和记忆查询；默认由程序依据实测结果判断局部子任务完成、推进路线并标记需要恢复。任务是否真正通过仍由独立评分器判定。
 
@@ -9,6 +9,7 @@
 [架构与工作流说明](docs/general-agent.zh-CN.md) · [可编辑架构 SVG](docs/images/project-architecture-measured.svg)
 
 - 默认 `--subgoal-updates measured`；`agent` 保留为模型自主更新子任务的可选消融模式。
+- 当前实验选择恢复为“程序判断＋定期记忆”：显式使用 `--subgoal-updates measured --mode query --memory-query-interval 10`。主模型仍制定子任务和路线，程序依据实测结果推进；保留当前距离分段评分，历史结果不重写。
 - `--mode query` 启用事件记忆和按需 Reader；`empty` 关闭额外 Reader。两组均保留整轮图像、对话和工具反馈，不能把 `empty` 理解成完全没有上下文记忆。
 - 主决策模型同时承担规划，没有额外独立规划模型 API。Reader 仅按问题筛选已记录的公开事件，`memory.md` 是导出文件。
 - 连续错误次数默认不终止任务（`--max-consecutive-errors 0`）；总请求数、原生动作、时间和跌倒终止仍有效。碰撞记录并扣分后继续。
@@ -21,31 +22,59 @@
 python -m go2_demo.general_episode_run \
   --task-config configs/general_agent/occluded_return.json --validate-only
 
-# 新建有记忆＋子任务的一轮运行；此命令会调用模型 API
+# 当前选择：程序判断子任务＋每 10 次普通请求查询记忆；此命令会调用模型 API
 MUJOCO_GL=egl OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONPATH=. \
 python -m go2_demo.general_episode_run \
   --task-config configs/general_agent/occluded_return.json \
-  --subgoal-updates measured --mode query \
+  --subgoal-updates measured --mode query --memory-query-interval 10 \
   --provider deepseek --model deepseek-flash \
   --api-key-file /path/to/key.txt --assets-dir assets \
-  --max-requests 1024 --max-reader-requests 16 \
+  --max-requests 1024 --max-reader-requests 128 \
   --max-native-actions 460 --actions-per-slice 6 \
   --max-sim-seconds 1880 --max-wall-seconds 4468 \
   --max-consecutive-errors 0 \
-  --output runs/planning-v2-query-new
+  --output runs/planning-v3-measured-periodic10-query-new
 ```
 
-无外部记忆对照改为 `--mode empty` 并使用新的输出目录。单目标配置为 `configs/general_agent/single_object.json`。每轮记录原始请求图像、公开事件、实际轨迹、独立评分和录像姿态；可离线导出录像：
+无外部记忆对照改为 `--mode empty --memory-query-interval 0` 并使用新的输出目录。单目标配置为 `configs/general_agent/single_object.json`。每轮记录原始请求图像、公开事件、实际轨迹、独立评分和录像姿态；可离线导出录像：
+
+上面的当前实验命令显式启用 `--memory-query-interval 10 --max-reader-requests 128`；两种角色共用 `--max-requests 1024`。通用 CLI 未指定参数时的默认间隔仍为 0；要做自主查询消融，将上面的间隔改为 0。开启定期查询后，每累计 10 次普通主模型请求，下一次只提供 `memory_query`，问题和筛选范围由主模型生成。普通请求失败也计入间隔；查询和 Reader 请求不计入。成功查询（包括空结果或缓存）重置间隔，失败保持待查询。任务完成、动作额度耗尽、Reader 额度耗尽或总请求剩余不足 3 次时旁路，不阻碍结束。`metrics.json` 的 `periodic_memory` 和事件日志区分强制／自主查询、实际 Reader 请求、缓存、空结果和旁路；候选事件大小限制及完整上下文策略不变。
+
+“主模型自行规划和判定子任务＋定期记忆”组合使用 `--mode query --subgoal-updates agent --memory-query-interval 10 --max-reader-requests 128`，其余预算沿用上方命令，并指定新的输出目录，例如 `runs/planning-v3-agent-periodic10-new`。主模型用 `set_subgoal` 规划目标，用 `update_subgoal` 声明完成、放弃、恢复和已完成路线前缀；观测和局部技能成功只提供诊断，不自动推进这些状态。设置／更新子任务同样计入 10 次普通请求。物理执行和最终独立评分保持各自职责，模型声明完成不等于任务通过。此组合直接复用现有模式，没有额外添加一个规划模型。
 
 ```bash
-MUJOCO_GL=egl python -m go2_demo.general_video runs/planning-v2-query-new/capture
+MUJOCO_GL=egl python -m go2_demo.general_video runs/planning-v3-measured-periodic10-query-new/capture
 
 python -m pytest tests/test_general_subgoals.py tests/test_general_agent.py \
   tests/test_general_run.py tests/test_general_memory.py \
-  tests/test_general_execution.py tests/test_memory_maze_agent.py -q
+  tests/test_general_execution.py tests/test_memory_maze_agent.py \
+  tests/test_general_periodic_memory.py tests/test_agent_periodic_memory_integration.py \
+  tests/test_distance_tiered_scoring.py tests/test_ordered_evaluation.py \
+  tests/test_scenarios.py -q
 ```
 
 录像导出需要可用的 FFmpeg。`scripts/check_general_agent_offline.py` 使用本地 MockTransport 和真实 MuJoCo，当前显式覆盖可选 `agent` 更新模式；它不评价模型识别能力，也不产生外部 API 请求。`scripts/archive_general_episode.py` 是高级 A/B 归档入口，要求事先冻结实验配置和源码，不是普通运行后的必要步骤。
+
+### 当前 A/B 距离评分（ordered_distance_tiers_v2）
+
+`configs/general_agent/occluded_return.json` 从本次修改起显式启用 `environment.scoring_policy=ordered_distance_tiers_v2`。成功标准为：先 A 后 B，在距各目标**中心 0.90–1.10 米**、朝向误差不超过 **0.25 rad** 时确认停稳，最后正常 `finish`，未跌倒且没有超出预算。局部接近工具仍测量可见表面点，不能替代中心距离验收。
+
+另按 `误差 = |目标中心距离 − 1.00 米|` 给距离分，A、B 各 50 分，过近与过远使用同一标准：
+
+| 距离误差 | 每个目标距离分 |
+|---|---:|
+| ≤0.10 米 | 50 |
+| (0.10, 0.20] 米 | 40 |
+| (0.20, 0.30] 米 | 30 |
+| (0.30, 0.50] 米 | 20 |
+| (0.50, 1.00] 米 | 10 |
+| >1.00 米或无有效停稳记录 | 0 |
+
+A 取运行中**最佳已确认停稳记录**，B 取**本轮结束、清理动作前的最终已确认停稳状态**；不能用 B 的历史最近点代替结束位置。A 未通过时，B 仍可获得距离分。距离分不因朝向、顺序、未调用 `finish` 或预算耗尽而自动归零，但这些条件仍决定 `success`；因此 **100 分也不自动代表任务通过**。跌倒或按旧碰撞策略发生终止性碰撞时，距离分清零。当前碰撞只扣分继续，每次扣 5 分，总分最低 0。
+
+`evaluation.evaluator-only.json` 和 `metrics.json` 的 `distance_scoring` 分别记录 A/B 的采样来源、中心距离、误差、原始档位分、停稳及安全条件筛选后的分数；`goal_points` 为两目标距离分之和，`score` 为扣碰撞分后的结果，`success` 单独记录严格验收。原始几何分 `raw_points` 只用于诊断，未停稳时不能计入总分。具体距离和评测坐标仍只用于独立评分，主模型仅收到里程碑布尔反馈。
+
+历史封存成绩保留原评分规则，不会被本次代码修改重写。未声明新策略的旧入口仍使用 `ordered_standoff_v1`；单目标任务不受这次 A/B 评分修改影响。评分回归可运行 `python -m pytest tests/test_distance_tiered_scoring.py tests/test_ordered_evaluation.py tests/test_general_run.py -q`，不调用模型 API。
 
 已有历史成功演示不能证明外部记忆收益：成功样例没有实际查询记忆；通用版的已有单轮结果也不足以证明稳定增益。本分支发布的是当前架构及可复现接口，旧实验分数应结合其冻结版本与实验条件解读。最新中断运行不作为完整失败成绩。
 

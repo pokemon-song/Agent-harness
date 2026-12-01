@@ -11,8 +11,9 @@ import time
 import numpy as np
 from PIL import Image
 
-from .general_agent import AgentLimits, GeneralAgent, READER_PROMPT, SYSTEM_PROMPT, AGENT_UPDATES_PROMPT, validate_task
+from .general_agent import AgentLimits, GeneralAgent, READER_PROMPT, SYSTEM_PROMPT, AGENT_UPDATES_PROMPT, validate_task, validate_memory_query_interval
 from .memory_maze_agent import MazeClient
+from .ordered_evaluation import DISTANCE_TIERED_POLICY, ordered_scoring_spec
 
 
 def write(path, value):
@@ -27,9 +28,11 @@ def load_config(path):
         raise ValueError("Configuration needs exactly task and environment")
     config["task"] = validate_task(config["task"])
     env = config["environment"]
-    if (not isinstance(env, dict) or set(env) - {"scenario", "floor_size_m", "checkpoint_target_ids"}
+    if (not isinstance(env, dict) or set(env) - {"scenario", "floor_size_m", "checkpoint_target_ids", "scoring_policy"}
             or not isinstance(env.get("scenario"), str) or not env["scenario"]):
         raise ValueError("Environment requires a scene identifier and optional adapter settings")
+    if "scoring_policy" in env:
+        ordered_scoring_spec(env["scoring_policy"])
     floor = env.get("floor_size_m")
     if floor is not None and (not isinstance(floor, list) or len(floor) != 2
                              or any(type(v) not in (int, float) or not math.isfinite(v) or v <= 1 for v in floor)):
@@ -58,6 +61,13 @@ class MujocoTaskAdapter:
         scene = get_scenario(config["environment"]["scenario"])
         # Shared collision policy: contacts are recorded and penalized, not terminal.
         scene = replace(scene, collision_penalty_points=5)
+        if "scoring_policy" in config["environment"]:
+            if scene.goal_kind != "ordered_standoff":
+                raise ValueError("Ordered scoring policies require an ordered-standoff scene")
+            spec = ordered_scoring_spec(config["environment"]["scoring_policy"])
+            scene = replace(scene, ordered_scoring_policy=spec["policy_version"],
+                            standoff_m=spec["standoff_m"], distance_tolerance_m=spec["distance_tolerance_m"],
+                            instruction=config["task"]["instruction"] + " " + config["task"]["requirements"])
         if "floor_size_m" in config["environment"]:
             scene = replace(scene, floor_half_size_m=tuple(v / 2 for v in config["environment"]["floor_size_m"]))
         self.backend = MujocoGo2Backend(Path(assets_dir), seed=seed, scenario=scene, stop_on_first_collision=False)
@@ -141,6 +151,7 @@ def run_episode(args):
     from .general_execution import GenericExecutor
 
     config = load_config(args.task_config)
+    memory_query_interval = validate_memory_query_interval(getattr(args, "memory_query_interval", 0), args.mode == "query")
     subgoal_updates = getattr(args, "subgoal_updates", "measured")
     if subgoal_updates not in {"agent", "measured"}:
         raise ValueError("subgoal_updates must be agent or measured")
@@ -151,6 +162,8 @@ def run_episode(args):
     # Credential paths and values are intentionally absent from the public protocol.
     write(out / "protocol.json", {"architecture": "generic_subgoal_evidence_v2" if subgoal_updates == "agent" else "generic_subgoal_evidence_v1", "mode": args.mode,
           "subgoal_updates": subgoal_updates,
+          "memory_query_interval": memory_query_interval,
+          "memory_query_interval_unit": "ordinary_planner_requests_since_successful_query",
           "subgoal_judgment_source": "main_model" if subgoal_updates == "agent" else "measured_rules",
           "route_progress_source": "model_declared_prefix" if subgoal_updates == "agent" else "executor_measured_prefix",
           "task": config["task"], "environment": config["environment"], "model": args.model,
@@ -166,8 +179,12 @@ def run_episode(args):
           "boundary_interlock": "existing_simulator_ground_truth_boundary_gate",
           "memory_updates": "throughout_episode", "automatic_stage_reset": False,
           "collision_policy": "record_and_penalize", "collision_penalty_points": 5,
+          "scoring_policy": (ordered_scoring_spec(config["environment"]["scoring_policy"])
+                             if "scoring_policy" in config["environment"] else None),
           "source_sha256": {str(p.name): hashlib.sha256(p.read_bytes()).hexdigest()
-                            for p in Path(__file__).parent.glob("general_*.py")}})
+                            for p in [*Path(__file__).parent.glob("general_*.py"),
+                                      *(Path(__file__).with_name(name) for name in
+                                        ("ordered_evaluation.py", "backend.py", "scenarios.py"))]}})
     log = RunLog(out)
     adapter = agent = planner = reader = None
     result = {"success": False, "termination": "initializing"}
@@ -186,7 +203,8 @@ def run_episode(args):
                                    max_native_actions=args.max_native_actions, actions_per_slice=args.actions_per_slice,
                                    on_action=lambda entry: log("native_action", detail=entry))
         agent = GeneralAgent(config["task"], planner, executor, reader=reader, feedback_provider=adapter.feedback,
-                             limits=limits, log=log, subgoal_updates=subgoal_updates)
+                             limits=limits, log=log, subgoal_updates=subgoal_updates,
+                             memory_query_interval=memory_query_interval)
         result = agent.run()
         evaluation = adapter.evaluation()
         collisions = len(adapter.backend.collision_events)
@@ -197,7 +215,23 @@ def run_episode(args):
         if not within_budgets and result["termination"] == "finish":
             result["termination"] = "budget_exhausted"
         checkpoints = evaluation.get("checkpoints", {})
-        if checkpoints:
+        if evaluation.get("scoring_policy") == DISTANCE_TIERED_POLICY:
+            # Distance progress remains measurable even if strict acceptance,
+            # order, heading, finish or episode budgets fail. A confirmed safe
+            # stop is still required; the independent scorer handles that.
+            distance_scoring = deepcopy(evaluation["distance_scoring"])
+            if adapter.backend._fallen_ever:
+                # A stale/mocked scorer response cannot override the backend's
+                # episode-wide safety evidence. Preserve raw geometric points.
+                for row in distance_scoring["checkpoints"].values():
+                    row.update(points=0, eligible=False)
+                    reasons = row.setdefault("ineligibility_reasons", [])
+                    if "GLOBAL_SAFETY_FAILURE" not in reasons:
+                        reasons.append("GLOBAL_SAFETY_FAILURE")
+                distance_scoring.update(total_points=0, runner_invalidations=["FALLEN"])
+            goal_points = distance_scoring["total_points"]
+            result.update(scoring_policy=DISTANCE_TIERED_POLICY, distance_scoring=distance_scoring)
+        elif checkpoints:
             order = evaluation.get("checkpoint_order", list(checkpoints))
             # Earlier achieved checkpoints retain partial credit; the final one
             # requires a properly finished successful episode, as in the benchmark.
@@ -249,6 +283,8 @@ def parser():
     p.add_argument("--task-config", type=Path, required=True)
     p.add_argument("--output", type=Path)
     p.add_argument("--mode", choices=("empty", "query"), default="query")
+    p.add_argument("--memory-query-interval", type=int, default=0,
+                   help="Require a memory query after N ordinary planner requests; 0 disables scheduling; requires query mode")
     p.add_argument("--subgoal-updates", choices=("agent", "measured"), default="measured",
                    help="Who judges subgoal completion, recovery and saved route progress; measured (default) uses observed execution results")
     p.add_argument("--provider", choices=("deepseek", "compatible"), default="deepseek")
@@ -273,12 +309,15 @@ def main():
     args = p.parse_args()
     try:
         config = load_config(args.task_config)
+        validate_memory_query_interval(args.memory_query_interval, args.mode == "query")
         AgentLimits(args.max_requests, args.max_reader_requests, args.max_consecutive_errors, args.max_wall_seconds)
         if min(args.max_native_actions, args.actions_per_slice) < 1 or not math.isfinite(args.max_sim_seconds) or args.max_sim_seconds <= 0:
             raise ValueError("Physical budgets must be positive")
         if args.validate_only:
             from .scenarios import get_scenario
             scene = get_scenario(config["environment"]["scenario"])
+            if "scoring_policy" in config["environment"] and scene.goal_kind != "ordered_standoff":
+                raise ValueError("Ordered scoring policies require an ordered-standoff scene")
             if not scene.supported:
                 raise ValueError("Scene requires unsupported physical capabilities")
             print(json.dumps({"valid": True, "task": config["task"]["id"], "targets": len(config["task"]["targets"]),
