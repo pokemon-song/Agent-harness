@@ -60,6 +60,8 @@ class Scenario:
     offline_only: bool = False
     nonterminal_contact_geoms: tuple[str, ...] = ()
     collision_penalty_points: int = 0
+    initial_xy_yaw: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    floor_variant: str = "standard"
 
     @property
     def supported(self) -> bool:
@@ -187,6 +189,9 @@ def list_scenarios(*, include_demo: bool = False) -> tuple[Scenario, ...]:
 
 
 def get_scenario(task_id: str) -> Scenario:
+    if task_id.startswith("memory_random_"):
+        from .randomized_scenarios import randomized_scenario
+        return randomized_scenario(task_id)
     for scenario in list_scenarios(include_demo=True):
         if scenario.task_id == task_id:
             return scenario
