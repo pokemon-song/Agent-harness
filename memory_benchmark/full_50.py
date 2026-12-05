@@ -11,22 +11,24 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from go2_demo.scenarios import get_scenario
 
-SCENES = [("go_to_red_cube", "红色方块"), ("go_to_blue_ball", "蓝色球体"),
-          ("go_to_green_cube", "绿色方块"), ("distinguish_texture_a", "字母 A 的白色标牌"),
-          ("distinguish_texture_b", "字母 B 的白色标牌"), ("distinguish_texture_c", "字母 C 的白色标牌"),
-          ("go_avoid_texture_cooker", "炉台后的红色标记"), ("go_avoid_texture_drawers", "抽屉柜后的红色标记"),
-          ("go_avoid_texture_sofa", "沙发后的红色标记"), ("memory_ab_occluded_v1", "A 后返回 B")]
-
-
 def instances():
-    return [{"id": f"F{n + 1:02d}", "scenario": SCENES[n // 5][0],
-             "description": SCENES[n // 5][1], "seed": n % 5} for n in range(50)]
+    result = []
+    for n in range(1, 51):
+        scene = get_scenario(f"memory_random_{n:02d}")
+        result.append({"id": f"F{n:02d}", "scenario": scene.task_id,
+                       "description": scene.title, "seed": n, "floor": scene.floor_variant})
+    return result
 
 
 def configuration(case):
-    if case["scenario"] == "memory_ab_occluded_v1":
-        return json.loads((ROOT / "configs/general_agent/occluded_return.json").read_text(encoding="utf-8"))
     scene = get_scenario(case["scenario"])
+    if scene.goal_kind == "ordered_standoff":
+        return {"task": {"id": case["scenario"], "instruction": scene.instruction,
+                         "targets": [{"target_id": "first_object", "description": "蓝色水瓶 A"},
+                                     {"target_id": "return_object", "description": "绿色急救箱 B"}],
+                         "requirements": "依次在距目标中心 0.82–1.18 米、朝向误差不超过 0.25 rad 时停稳。先 A 后 B，B 最后须调用 finish。碰撞扣分后继续，跌倒终止。"},
+                "environment": {"scenario": case["scenario"], "floor_size_m": [24, 18],
+                                "checkpoint_target_ids": {"A": "first_object", "B": "return_object"}}}
     if not scene.supported or scene.goal_kind != "standoff":
         raise ValueError("Expected a supported single-target standoff scene")
     return {"task": {"id": case["scenario"], "instruction": scene.instruction,

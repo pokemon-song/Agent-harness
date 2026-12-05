@@ -172,8 +172,9 @@ class MujocoGo2Backend:
         self.policy = torch.jit.load(io.BytesIO(policy_bytes), map_location="cpu")
         self.policy.eval()
         # This is an episode reset, not an action implementation.
-        self.data.qpos[:3] = [0, 0, 0.34]
-        self.data.qpos[3:7] = [1, 0, 0, 0]
+        initial = getattr(scenario, "initial_xy_yaw", (0.0, 0.0, 0.0))
+        self.data.qpos[:3] = [initial[0], initial[1], 0.34]
+        self.data.qpos[3:7] = [math.cos(initial[2] / 2), 0, 0, math.sin(initial[2] / 2)]
         self.data.qpos[self._qpos_ids] = self.default_angles
         mujoco.mj_forward(self.model, self.data)
         self._advance_zero(1.0, record=False)
@@ -220,18 +221,23 @@ class MujocoGo2Backend:
         ET.SubElement(visual, "headlight", diffuse="0.7 0.7 0.7", ambient="0.3 0.3 0.3", specular="0.2 0.2 0.2")
         ET.SubElement(visual, "map", znear="0.01", zfar="20")
         asset = root.find("asset")
-        ET.SubElement(asset, "texture", name="floor_texture", type="2d", builtin="checker", rgb1="0.28 0.32 0.36", rgb2="0.42 0.46 0.50", width="128", height="128")
+        floor_variant = getattr(self.scenario, "floor_variant", "standard")
+        floors = {"standard": ("0.28 0.32 0.36", "0.42 0.46 0.50", "1 .005 .0001"),
+                  "tile": ("0.50 0.52 0.53", "0.72 0.73 0.71", ".7 .005 .0001"),
+                  "mat": ("0.18 0.24 0.18", "0.28 0.34 0.25", "1.2 .005 .0001")}
+        rgb1, rgb2, friction = floors[floor_variant]
+        ET.SubElement(asset, "texture", name="floor_texture", type="2d", builtin="checker", rgb1=rgb1, rgb2=rgb2, width="128", height="128")
         ET.SubElement(asset, "material", name="floor_material", texture="floor_texture", texrepeat="12 12", texuniform="true", reflectance="0")
         world = root.find("worldbody")
         ET.SubElement(world, "light", pos="0 0 4", dir="0 0 -1", diffuse="0.8 0.8 0.8", directional="true")
         floor_size = getattr(self.scenario, "floor_half_size_m", None)
         if floor_size is None:
-            ET.SubElement(world, "geom", name="floor", type="plane", size="10 10 .1", material="floor_material", friction="1 .005 .0001")
+            ET.SubElement(world, "geom", name="floor", type="plane", size="10 10 .1", material="floor_material", friction=friction)
         else:
             # The finite platform's top is at z=0.
             ET.SubElement(world, "geom", name="floor", type="box", pos="0 0 -.1",
                           size=f"{floor_size[0]} {floor_size[1]} .1",
-                          material="floor_material", friction="1 .005 .0001")
+                          material="floor_material", friction=friction)
         if self.scenario is None:
             target_x, target_y = self._target_xy
             ET.SubElement(world, "geom", name="red_target", type="box", pos=f"{target_x} {target_y} .5", size=".08 .20 .5", rgba=".85 .035 .025 1", friction="1 .005 .0001")
